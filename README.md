@@ -82,7 +82,8 @@ After a rename, BluFang offers to restart the Bluetooth Support Service (`bthser
 
 ## Screenshots
 
-> **Placeholder: no screenshots yet.** BluFang must run elevated and displays the real MAC addresses of paired devices, so screenshots have not been captured. To add them, run the script as Administrator, capture the device list and a device detail view (redact MAC addresses if needed), save them under `docs/`, and link them here.
+![Device list (MAC addresses blurred)](docs/device-list.png)
 
-<!-- ![Device list](docs/device-list.png) -->
+<!-- Device detail view not captured yet: run as Administrator, open a device, blur its MAC, save as docs/device-details.png -->
+
 <!-- ![Device details](docs/device-details.png) -->
