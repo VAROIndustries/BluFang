@@ -76,7 +76,7 @@ A rename writes the new name to:
 1. `HKLM\SYSTEM\CurrentControlSet\Services\BTHPORT\Parameters\Devices\<mac>` as the `FriendlyName` value (REG_BINARY, UTF-8)
 2. Any matching `FriendlyName` values under `HKLM\SYSTEM\CurrentControlSet\Enum\BTHENUM` and `...\Enum\BTHLE` (REG_SZ)
 
-If a key is protected, BluFang takes ownership of it for the Administrators group and grants the current user access before writing, falling back to `reg.exe` as a last resort. Each write is reported as `OK` or `FAILED`.
+If a plain write is refused, BluFang enables the `SeTakeOwnershipPrivilege` privilege, takes ownership of the key for the Administrators group, grants Administrators write access, and writes again, falling back to `reg.exe` as a last resort. After every write it reads the value back. A value is reported as `OK` only when the read-back holds the new name; otherwise it is reported as `FAILED` with the reason. The device list shows the new name only once the `BTHPORT` value has been read back with it.
 
 After a rename, BluFang offers to restart the Bluetooth Support Service (`bthserv`). You may still need to reconnect the device before the new name shows up everywhere in Windows.
 

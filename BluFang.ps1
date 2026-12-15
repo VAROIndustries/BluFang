@@ -551,12 +551,131 @@ function Get-BLERSSI {
 
 # ─── Registry Write Helpers ───
 
+# Token privilege helper. Administrators hold SeTakeOwnershipPrivilege, but a
+# privilege held in a token is not usable until it is enabled, and most are
+# disabled by default. This follows Microsoft's "Enabling and Disabling
+# Privileges in C++" sample: LookupPrivilegeValue, then AdjustTokenPrivileges,
+# then a check for ERROR_NOT_ALL_ASSIGNED (AdjustTokenPrivileges can return
+# success without changing anything).
+if (-not ('BluFang.TokenPrivilege' -as [type])) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+namespace BluFang {
+    public static class TokenPrivilege {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct LUID { public uint LowPart; public int HighPart; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct TOKEN_PRIVILEGES {
+            public uint PrivilegeCount;
+            public LUID Luid;
+            public uint Attributes;
+        }
+
+        private const uint TOKEN_ADJUST_PRIVILEGES = 0x0020;
+        private const uint TOKEN_QUERY = 0x0008;
+        private const uint SE_PRIVILEGE_ENABLED = 0x00000002;
+        private const int ERROR_NOT_ALL_ASSIGNED = 1300;
+
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GetCurrentProcess();
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr handle);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool OpenProcessToken(IntPtr processHandle, uint desiredAccess, out IntPtr tokenHandle);
+
+        [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool LookupPrivilegeValue(string systemName, string name, out LUID luid);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool AdjustTokenPrivileges(IntPtr tokenHandle, bool disableAllPrivileges,
+            ref TOKEN_PRIVILEGES newState, uint bufferLength, IntPtr previousState, IntPtr returnLength);
+
+        // Enables or disables one privilege in the current process token.
+        // Returns null on success, or a short reason on failure.
+        public static string Set(string privilege, bool enable) {
+            IntPtr token;
+            if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, out token)) {
+                return "OpenProcessToken error " + Marshal.GetLastWin32Error();
+            }
+            try {
+                LUID luid;
+                if (!LookupPrivilegeValue(null, privilege, out luid)) {
+                    return "LookupPrivilegeValue error " + Marshal.GetLastWin32Error();
+                }
+                TOKEN_PRIVILEGES tp = new TOKEN_PRIVILEGES();
+                tp.PrivilegeCount = 1;
+                tp.Luid = luid;
+                tp.Attributes = enable ? SE_PRIVILEGE_ENABLED : 0;
+                if (!AdjustTokenPrivileges(token, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero)) {
+                    return "AdjustTokenPrivileges error " + Marshal.GetLastWin32Error();
+                }
+                if (Marshal.GetLastWin32Error() == ERROR_NOT_ALL_ASSIGNED) {
+                    return "this account does not hold " + privilege;
+                }
+                return null;
+            } finally {
+                CloseHandle(token);
+            }
+        }
+    }
+}
+"@
+}
+
+function Test-RegistryValueMatches {
+    <#
+    .SYNOPSIS
+    Reads a value back from HKLM and checks that it holds exactly what was written.
+    #>
+    param(
+        [string]$HivePath,
+        [string]$ValueName,
+        $ValueData,
+        [Microsoft.Win32.RegistryValueKind]$Kind
+    )
+
+    try {
+        $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($HivePath, $false)
+        if (-not $key) { return $false }
+        try {
+            if ($key.GetValueKind($ValueName) -ne $Kind) { return $false }
+            $actual = $key.GetValue($ValueName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        } finally {
+            $key.Close()
+        }
+    } catch {
+        return $false
+    }
+
+    if ($Kind -eq [Microsoft.Win32.RegistryValueKind]::Binary) {
+        $expected = [byte[]]$ValueData
+        if ($actual -isnot [byte[]] -or $actual.Length -ne $expected.Length) { return $false }
+        for ($i = 0; $i -lt $expected.Length; $i++) {
+            if ($actual[$i] -ne $expected[$i]) { return $false }
+        }
+        return $true
+    }
+
+    return ([string]$actual) -ceq ([string]$ValueData)
+}
+
 function Set-RegistryValueWithPrivilege {
     <#
     .SYNOPSIS
-    Writes a registry value using .NET RegistryKey API with privilege escalation.
-    Set-ItemProperty fails on protected BT keys even as admin — this takes
-    ownership and grants access before writing.
+    Writes an HKLM registry value, then reads it back to confirm it took.
+    .DESCRIPTION
+    Tries, in order, stopping at the first one that reads back correctly:
+      1. A plain write, asking only for the rights a write needs.
+      2. Taking ownership of the key for Administrators (with
+         SeTakeOwnershipPrivilege enabled, per Microsoft's "Taking Object
+         Ownership in C++" sample), then granting Administrators write access.
+      3. reg.exe.
+    Returns an object with Ok (read-back matched), Method and Detail.
     #>
     param(
         [string]$HivePath,      # e.g. "SYSTEM\CurrentControlSet\Services\BTHPORT\..."
@@ -565,76 +684,101 @@ function Set-RegistryValueWithPrivilege {
         [Microsoft.Win32.RegistryValueKind]$Kind
     )
 
-    $wrote = $false
+    $errors = @()
+    $permCheck = [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree
+    $rights = [System.Security.AccessControl.RegistryRights]
+    $adminSid = New-Object System.Security.Principal.SecurityIdentifier(
+        [System.Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)
 
-    # Enable backup/restore privileges for the current process
+    # 1. Plain write
     try {
-        $privRule = New-Object System.Security.AccessControl.RegistryAccessRule(
-            [System.Security.Principal.WindowsIdentity]::GetCurrent().Name,
-            'FullControl',
-            'Allow'
-        )
-
-        $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($HivePath, 'ReadWriteSubTree', 'FullControl')
-        if ($key) {
-            $key.SetValue($ValueName, $ValueData, $Kind)
-            $key.Close()
-            $wrote = $true
-        }
+        $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($HivePath, $permCheck, ($rights::SetValue -bor $rights::QueryValues))
+        if (-not $key) { throw "key not found" }
+        try { $key.SetValue($ValueName, $ValueData, $Kind) } finally { $key.Close() }
     } catch {
-        # If direct write fails, try taking ownership first
-        try {
-            $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
-                $HivePath,
-                [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
-                [System.Security.AccessControl.RegistryRights]::TakeOwnership
-            )
-            if ($key) {
-                $acl = $key.GetAccessControl()
-                $admin = New-Object System.Security.Principal.NTAccount('BUILTIN', 'Administrators')
-                $acl.SetOwner($admin)
-                $key.SetAccessControl($acl)
-                $key.Close()
-
-                # Re-open with write access after taking ownership
-                $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
-                    $HivePath,
-                    [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
-                    [System.Security.AccessControl.RegistryRights]::SetValue -bor
-                    [System.Security.AccessControl.RegistryRights]::ReadKey
-                )
-                if ($key) {
-                    $acl = $key.GetAccessControl()
-                    $acl.AddAccessRule($privRule)
-                    $key.SetAccessControl($acl)
-                    $key.SetValue($ValueName, $ValueData, $Kind)
-                    $key.Close()
-                    $wrote = $true
-                }
-            }
-        } catch {
-            # Last resort: use reg.exe
-            try {
-                $regExe = Join-Path $env:SystemRoot 'System32\reg.exe'
-                if ($Kind -eq [Microsoft.Win32.RegistryValueKind]::Binary) {
-                    $hexStr = ($ValueData | ForEach-Object { '{0:x2}' -f $_ }) -join ''
-                    $null = & $regExe add "HKLM\$HivePath" /v $ValueName /t REG_BINARY /d $hexStr /f 2>&1
-                } else {
-                    $null = & $regExe add "HKLM\$HivePath" /v $ValueName /t REG_SZ /d "$ValueData" /f 2>&1
-                }
-                if ($LASTEXITCODE -eq 0) { $wrote = $true }
-            } catch {
-                Write-Verbose "reg.exe fallback failed: $_"
-            }
-        }
+        $errors += "direct: $($_.Exception.Message)"
+    }
+    if (Test-RegistryValueMatches -HivePath $HivePath -ValueName $ValueName -ValueData $ValueData -Kind $Kind) {
+        return [PSCustomObject]@{ Ok = $true; Method = 'direct'; Detail = '' }
     }
 
-    return $wrote
+    # 2. Take ownership, grant Administrators write access, write again
+    try {
+        $privError = [BluFang.TokenPrivilege]::Set('SeTakeOwnershipPrivilege', $true)
+        if ($privError) { throw "could not enable SeTakeOwnershipPrivilege: $privError" }
+        try {
+            $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($HivePath, $permCheck, $rights::TakeOwnership)
+            if (-not $key) { throw "key not found" }
+            try {
+                $acl = New-Object System.Security.AccessControl.RegistrySecurity
+                $acl.SetOwner($adminSid)
+                $key.SetAccessControl($acl)
+            } finally {
+                $key.Close()
+            }
+        } finally {
+            # Microsoft's sample disables the privilege again as soon as ownership is set
+            $null = [BluFang.TokenPrivilege]::Set('SeTakeOwnershipPrivilege', $false)
+        }
+
+        # As owner, Administrators can now change the key's permissions
+        $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($HivePath, $permCheck, ($rights::ReadPermissions -bor $rights::ChangePermissions))
+        if (-not $key) { throw "key not found after taking ownership" }
+        try {
+            $acl = $key.GetAccessControl()
+            $rule = New-Object System.Security.AccessControl.RegistryAccessRule(
+                $adminSid,
+                ($rights::SetValue -bor $rights::QueryValues),
+                [System.Security.AccessControl.AccessControlType]::Allow
+            )
+            $acl.AddAccessRule($rule)
+            $key.SetAccessControl($acl)
+        } finally {
+            $key.Close()
+        }
+
+        $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($HivePath, $permCheck, ($rights::SetValue -bor $rights::QueryValues))
+        if (-not $key) { throw "key not found after granting access" }
+        try { $key.SetValue($ValueName, $ValueData, $Kind) } finally { $key.Close() }
+    } catch {
+        $errors += "take-ownership: $($_.Exception.Message)"
+    }
+    if (Test-RegistryValueMatches -HivePath $HivePath -ValueName $ValueName -ValueData $ValueData -Kind $Kind) {
+        return [PSCustomObject]@{ Ok = $true; Method = 'take-ownership'; Detail = '' }
+    }
+
+    # 3. reg.exe. Keep its error text from stopping the script ($ErrorActionPreference is 'Stop' at the top).
+    try {
+        $ErrorActionPreference = 'Continue'
+        $regExe = Join-Path $env:SystemRoot 'System32\reg.exe'
+        if ($Kind -eq [Microsoft.Win32.RegistryValueKind]::Binary) {
+            $hexStr = ($ValueData | ForEach-Object { '{0:x2}' -f $_ }) -join ''
+            $regOut = & $regExe add "HKLM\$HivePath" /v $ValueName /t REG_BINARY /d $hexStr /f 2>&1
+        } else {
+            $regOut = & $regExe add "HKLM\$HivePath" /v $ValueName /t REG_SZ /d "$ValueData" /f 2>&1
+        }
+        if ($LASTEXITCODE -ne 0) { $errors += "reg.exe: exit $LASTEXITCODE $(($regOut | Out-String).Trim())" }
+    } catch {
+        $errors += "reg.exe: $($_.Exception.Message)"
+    } finally {
+        $ErrorActionPreference = 'Stop'
+    }
+    if (Test-RegistryValueMatches -HivePath $HivePath -ValueName $ValueName -ValueData $ValueData -Kind $Kind) {
+        return [PSCustomObject]@{ Ok = $true; Method = 'reg.exe'; Detail = '' }
+    }
+
+    $detail = if ($errors) { $errors -join '; ' } else { 'write reported no error, but the value read back differs' }
+    return [PSCustomObject]@{ Ok = $false; Method = ''; Detail = $detail }
 }
 
 # ─── Rename Functions ───
 
 function Rename-BluetoothDevice {
+    <#
+    .SYNOPSIS
+    Writes the new name to every place BluFang renames, and returns one result
+    per value: Target, Ok (the value read back holds the new name), Method, Detail.
+    #>
     param([PSCustomObject]$Device, [string]$NewName)
 
     $mac = $Device.Mac.ToLower()
@@ -644,37 +788,30 @@ function Rename-BluetoothDevice {
     # 1. BTHPORT — write as REG_BINARY (UTF-8 + null)
     $bthportKey = "SYSTEM\CurrentControlSet\Services\BTHPORT\Parameters\Devices\$mac"
     $nameBytes = [System.Text.Encoding]::UTF8.GetBytes($NewName + [char]0)
-    $ok = Set-RegistryValueWithPrivilege -HivePath $bthportKey -ValueName 'FriendlyName' -ValueData $nameBytes -Kind ([Microsoft.Win32.RegistryValueKind]::Binary)
-    $results += "BTHPORT: $(if ($ok) { 'OK' } else { 'FAILED' })"
+    $r = Set-RegistryValueWithPrivilege -HivePath $bthportKey -ValueName 'FriendlyName' -ValueData $nameBytes -Kind ([Microsoft.Win32.RegistryValueKind]::Binary)
+    $results += [PSCustomObject]@{ Target = 'BTHPORT'; Ok = $r.Ok; Method = $r.Method; Detail = $r.Detail }
 
     # 2. BTHENUM — write as REG_SZ (classic BT PnP entries)
-    $btheNumBase = "HKLM:\SYSTEM\CurrentControlSet\Enum\BTHENUM"
-    if (Test-Path $btheNumBase) {
-        Get-ChildItem $btheNumBase -Recurse -ErrorAction SilentlyContinue |
-            Where-Object { $_.PSChildName -match $macUpper } |
-            ForEach-Object {
-                $fnProp = Get-ItemProperty -Path $_.PSPath -Name 'FriendlyName' -ErrorAction SilentlyContinue
-                if ($fnProp) {
-                    $subKey = $_.Name -replace '^HKEY_LOCAL_MACHINE\\', ''
-                    $ok = Set-RegistryValueWithPrivilege -HivePath $subKey -ValueName 'FriendlyName' -ValueData $NewName -Kind ([Microsoft.Win32.RegistryValueKind]::String)
-                    $results += "BTHENUM ($($_.PSChildName)): $(if ($ok) { 'OK' } else { 'FAILED' })"
-                }
-            }
-    }
-
     # 3. BTHLE — write as REG_SZ (BLE PnP entries)
-    $bthLEBase = "HKLM:\SYSTEM\CurrentControlSet\Enum\BTHLE"
-    if (Test-Path $bthLEBase) {
-        Get-ChildItem $bthLEBase -Recurse -ErrorAction SilentlyContinue |
-            Where-Object { $_.PSChildName -match $mac } |
-            ForEach-Object {
-                $fnProp = Get-ItemProperty -Path $_.PSPath -Name 'FriendlyName' -ErrorAction SilentlyContinue
-                if ($fnProp -and $fnProp.FriendlyName -ne $null) {
-                    $subKey = $_.Name -replace '^HKEY_LOCAL_MACHINE\\', ''
-                    $ok = Set-RegistryValueWithPrivilege -HivePath $subKey -ValueName 'FriendlyName' -ValueData $NewName -Kind ([Microsoft.Win32.RegistryValueKind]::String)
-                    $results += "BTHLE ($($_.PSChildName)): $(if ($ok) { 'OK' } else { 'FAILED' })"
-                }
+    # Note: Microsoft documents the Enum tree as reserved for the OS ("Drivers and
+    # Windows applications must not access the Enum tree directly"). These writes
+    # are kept for now; see the open question in the pull request.
+    $enumTargets = @(
+        @{ Label = 'BTHENUM'; Base = 'HKLM:\SYSTEM\CurrentControlSet\Enum\BTHENUM'; Match = $macUpper },
+        @{ Label = 'BTHLE';   Base = 'HKLM:\SYSTEM\CurrentControlSet\Enum\BTHLE';   Match = $mac }
+    )
+    foreach ($t in $enumTargets) {
+        if (-not (Test-Path $t.Base)) { continue }
+        $keys = Get-ChildItem $t.Base -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.PSChildName -match $t.Match }
+        foreach ($k in $keys) {
+            $fnProp = Get-ItemProperty -Path $k.PSPath -Name 'FriendlyName' -ErrorAction SilentlyContinue
+            if ($fnProp -and $null -ne $fnProp.FriendlyName) {
+                $subKey = $k.Name -replace '^HKEY_LOCAL_MACHINE\\', ''
+                $r = Set-RegistryValueWithPrivilege -HivePath $subKey -ValueName 'FriendlyName' -ValueData $NewName -Kind ([Microsoft.Win32.RegistryValueKind]::String)
+                $results += [PSCustomObject]@{ Target = "$($t.Label) ($($k.PSChildName))"; Ok = $r.Ok; Method = $r.Method; Detail = $r.Detail }
             }
+        }
     }
 
     return $results
@@ -690,17 +827,24 @@ function Restore-BluetoothDeviceName {
 
     $mac = $Device.Mac.ToLower()
     $bthportKey = "SYSTEM\CurrentControlSet\Services\BTHPORT\Parameters\Devices\$mac"
+    $cleared = [byte[]](0)
 
     # Clear BTHPORT FriendlyName (single null byte = use device-reported name)
-    Set-RegistryValueWithPrivilege -HivePath $bthportKey -ValueName 'FriendlyName' -ValueData ([byte[]](0)) -Kind ([Microsoft.Win32.RegistryValueKind]::Binary) | Out-Null
+    Set-RegistryValueWithPrivilege -HivePath $bthportKey -ValueName 'FriendlyName' -ValueData $cleared -Kind ([Microsoft.Win32.RegistryValueKind]::Binary) | Out-Null
 
     # Restore BTHENUM / BTHLE to original name
-    Rename-BluetoothDevice -Device $Device -NewName $originalName | Out-Null
+    $enumResults = Rename-BluetoothDevice -Device $Device -NewName $originalName
 
     # Re-clear BTHPORT so Windows uses the device name
-    Set-RegistryValueWithPrivilege -HivePath $bthportKey -ValueName 'FriendlyName' -ValueData ([byte[]](0)) -Kind ([Microsoft.Win32.RegistryValueKind]::Binary) | Out-Null
+    $final = Set-RegistryValueWithPrivilege -HivePath $bthportKey -ValueName 'FriendlyName' -ValueData $cleared -Kind ([Microsoft.Win32.RegistryValueKind]::Binary)
 
-    return $true
+    foreach ($r in ($enumResults | Where-Object { $_.Target -ne 'BTHPORT' -and -not $_.Ok })) {
+        Write-Host "    $($r.Target): FAILED - $($r.Detail)" -ForegroundColor Red
+    }
+    if (-not $final.Ok) {
+        Write-Host "    BTHPORT: FAILED - $($final.Detail)" -ForegroundColor Red
+    }
+    return [bool]$final.Ok
 }
 
 # ─── Signal Strength Display ───
@@ -857,22 +1001,34 @@ function Show-DeviceDetails {
                     $confirm = Read-Host
                     if ($confirm -ne 'n' -and $confirm -ne 'N') {
                         try {
-                            $renameResults = Rename-BluetoothDevice -Device $Device -NewName $newName
+                            $renameResults = @(Rename-BluetoothDevice -Device $Device -NewName $newName)
                             Write-Host ''
                             foreach ($r in $renameResults) {
-                                $color = if ($r -match 'OK') { 'Green' } else { 'Red' }
-                                Write-Host "    $r" -ForegroundColor $color
+                                if ($r.Ok) {
+                                    Write-Host "    $($r.Target): OK (read back, $($r.Method))" -ForegroundColor Green
+                                } else {
+                                    Write-Host "    $($r.Target): FAILED - $($r.Detail)" -ForegroundColor Red
+                                }
                             }
-                            $anyOk = ($renameResults | Where-Object { $_ -match 'OK' }).Count -gt 0
-                            if ($anyOk) {
+                            $okCount = @($renameResults | Where-Object { $_.Ok }).Count
+                            $bthportOk = @($renameResults | Where-Object { $_.Target -eq 'BTHPORT' -and $_.Ok }).Count -gt 0
+
+                            # BluFang's own list reads the name from BTHPORT, so only show the
+                            # new name here once that value has been read back with it.
+                            if ($bthportOk) {
                                 $Device.DisplayName = $newName
                                 $Device.CustomName = $newName
                                 $Device.IsRenamed = $true
-                                Write-Host ''
-                                Write-Host '  Renamed successfully!' -ForegroundColor Green
+                            }
+
+                            Write-Host ''
+                            if ($okCount -eq $renameResults.Count) {
+                                Write-Host "  Renamed: all $okCount registry values now hold the new name." -ForegroundColor Green
+                            } elseif ($okCount -gt 0) {
+                                Write-Host "  Rename incomplete: $okCount of $($renameResults.Count) registry values hold the new name." -ForegroundColor Yellow
+                                Write-Host '  Windows may keep showing the old name. The FAILED lines above say why.' -ForegroundColor Yellow
                             } else {
-                                Write-Host ''
-                                Write-Host '  All writes failed. Try running as Administrator.' -ForegroundColor Red
+                                Write-Host '  Rename failed: no registry value could be changed. The FAILED lines above say why.' -ForegroundColor Red
                             }
                             Write-Host '  You may need to reconnect the device or restart Bluetooth.' -ForegroundColor DarkGray
                             Write-Host ''
