@@ -7,7 +7,7 @@
     Named after Harald Bluetooth, the Viking king who united Denmark and Norway
     — just like this tool unites you with your device names.
 .NOTES
-    Requires Administrator privileges (registry writes).
+    Requires Administrator privileges (registry and device-property writes).
     Works with Windows PowerShell 5.1 and PowerShell 7+.
 #>
 
@@ -627,6 +627,131 @@ namespace BluFang {
 "@
 }
 
+# ─── Device Property Helper ───
+# Microsoft documents DEVPKEY_Device_FriendlyName as a property that
+# installation applications may change, set with SetupDiSetDeviceProperty and
+# read with SetupDiGetDeviceProperty, and says apps must not change device
+# properties by writing the registry directly. This helper does it that way,
+# through the Plug and Play manager, so Windows knows the name changed.
+if (-not ('BluFang.DevNodeName' -as [type])) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+namespace BluFang {
+    public static class DevNodeName {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SP_DEVINFO_DATA {
+            public uint cbSize;
+            public Guid ClassGuid;
+            public uint DevInst;
+            public IntPtr Reserved;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct DEVPROPKEY {
+            public Guid fmtid;
+            public uint pid;
+        }
+
+        private const uint DEVPROP_TYPE_STRING = 0x00000012;
+        private const int ERROR_NOT_FOUND = 1168;
+        private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
+        // DEVPKEY_Device_FriendlyName (devpkey.h)
+        private static DEVPROPKEY FriendlyNameKey() {
+            DEVPROPKEY k = new DEVPROPKEY();
+            k.fmtid = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0");
+            k.pid = 14;
+            return k;
+        }
+
+        [DllImport("setupapi.dll", SetLastError = true)]
+        private static extern IntPtr SetupDiCreateDeviceInfoList(IntPtr classGuid, IntPtr hwndParent);
+
+        [DllImport("setupapi.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool SetupDiOpenDeviceInfoW(IntPtr deviceInfoSet, string deviceInstanceId,
+            IntPtr hwndParent, uint openFlags, ref SP_DEVINFO_DATA deviceInfoData);
+
+        [DllImport("setupapi.dll", SetLastError = true)]
+        private static extern bool SetupDiSetDevicePropertyW(IntPtr deviceInfoSet, ref SP_DEVINFO_DATA deviceInfoData,
+            ref DEVPROPKEY propertyKey, uint propertyType, byte[] propertyBuffer, uint propertyBufferSize, uint flags);
+
+        [DllImport("setupapi.dll", SetLastError = true)]
+        private static extern bool SetupDiGetDevicePropertyW(IntPtr deviceInfoSet, ref SP_DEVINFO_DATA deviceInfoData,
+            ref DEVPROPKEY propertyKey, out uint propertyType, byte[] propertyBuffer, uint propertyBufferSize,
+            out uint requiredSize, uint flags);
+
+        [DllImport("setupapi.dll", SetLastError = true)]
+        private static extern bool SetupDiDestroyDeviceInfoList(IntPtr deviceInfoSet);
+
+        private static IntPtr Open(string instanceId, ref SP_DEVINFO_DATA data, out string error) {
+            error = null;
+            IntPtr set = SetupDiCreateDeviceInfoList(IntPtr.Zero, IntPtr.Zero);
+            if (set == INVALID_HANDLE_VALUE) {
+                error = "SetupDiCreateDeviceInfoList error " + Marshal.GetLastWin32Error();
+                return INVALID_HANDLE_VALUE;
+            }
+            data.cbSize = (uint)Marshal.SizeOf(typeof(SP_DEVINFO_DATA));
+            if (!SetupDiOpenDeviceInfoW(set, instanceId, IntPtr.Zero, 0, ref data)) {
+                error = "SetupDiOpenDeviceInfo error " + Marshal.GetLastWin32Error();
+                SetupDiDestroyDeviceInfoList(set);
+                return INVALID_HANDLE_VALUE;
+            }
+            return set;
+        }
+
+        // Sets DEVPKEY_Device_FriendlyName on one device instance.
+        // Returns null on success, or a short reason on failure.
+        public static string Set(string instanceId, string name) {
+            SP_DEVINFO_DATA data = new SP_DEVINFO_DATA();
+            string error;
+            IntPtr set = Open(instanceId, ref data, out error);
+            if (set == INVALID_HANDLE_VALUE) { return error; }
+            try {
+                DEVPROPKEY key = FriendlyNameKey();
+                // NULL-terminated UTF-16; the size includes the terminator.
+                byte[] buffer = System.Text.Encoding.Unicode.GetBytes(name + "\0");
+                if (!SetupDiSetDevicePropertyW(set, ref data, ref key, DEVPROP_TYPE_STRING, buffer, (uint)buffer.Length, 0)) {
+                    return "SetupDiSetDeviceProperty error " + Marshal.GetLastWin32Error();
+                }
+                return null;
+            } finally {
+                SetupDiDestroyDeviceInfoList(set);
+            }
+        }
+
+        // Reads DEVPKEY_Device_FriendlyName back. Returns the name, or null when
+        // it is not set; error holds a reason when the read itself failed.
+        public static string Get(string instanceId, out string error) {
+            SP_DEVINFO_DATA data = new SP_DEVINFO_DATA();
+            IntPtr set = Open(instanceId, ref data, out error);
+            if (set == INVALID_HANDLE_VALUE) { return null; }
+            try {
+                DEVPROPKEY key = FriendlyNameKey();
+                uint type;
+                uint required;
+                byte[] buffer = new byte[1024];
+                if (!SetupDiGetDevicePropertyW(set, ref data, ref key, out type, buffer, (uint)buffer.Length, out required, 0)) {
+                    int err = Marshal.GetLastWin32Error();
+                    if (err == ERROR_NOT_FOUND) { return null; }
+                    error = "SetupDiGetDeviceProperty error " + err;
+                    return null;
+                }
+                if (type != DEVPROP_TYPE_STRING) {
+                    error = "unexpected property type " + type;
+                    return null;
+                }
+                return System.Text.Encoding.Unicode.GetString(buffer, 0, (int)required).TrimEnd('\0');
+            } finally {
+                SetupDiDestroyDeviceInfoList(set);
+            }
+        }
+    }
+}
+"@
+}
+
 function Test-RegistryValueMatches {
     <#
     .SYNOPSIS
@@ -773,6 +898,44 @@ function Set-RegistryValueWithPrivilege {
 
 # ─── Rename Functions ───
 
+function Get-BluetoothDevNodeIds {
+    <#
+    .SYNOPSIS
+    Instance IDs of the device's own Plug and Play entries: BTHENUM\DEV_<mac>
+    (classic Bluetooth) and BTHLE\DEV_<mac> (Bluetooth LE). Child entries such
+    as profiles, GATT services and the HID keyboard are left alone.
+    #>
+    param([string]$Mac)
+    $macHex = $Mac.ToUpper() -replace '[^0-9A-F]', ''
+    $pattern = '^(BTHENUM|BTHLE)\\DEV_' + $macHex + '\\'
+    @(Get-PnpDevice -ErrorAction SilentlyContinue |
+        Where-Object { $_.InstanceId -match $pattern } |
+        ForEach-Object { $_.InstanceId })
+}
+
+function Set-DevNodeFriendlyName {
+    <#
+    .SYNOPSIS
+    Sets DEVPKEY_Device_FriendlyName through SetupDiSetDeviceProperty, then
+    reads it back with SetupDiGetDeviceProperty. Returns Ok, Method, Detail.
+    #>
+    param([string]$InstanceId, [string]$Name)
+
+    $setError = [BluFang.DevNodeName]::Set($InstanceId, $Name)
+    $readError = $null
+    $readBack = [BluFang.DevNodeName]::Get($InstanceId, [ref]$readError)
+    if ($readBack -ceq $Name) {
+        return [PSCustomObject]@{ Ok = $true; Method = 'device property'; Detail = '' }
+    }
+
+    $parts = @()
+    if ($setError) { $parts += $setError }
+    if ($readError) { $parts += "read-back: $readError" }
+    elseif ($null -eq $readBack) { $parts += 'read-back: no name set' }
+    else { $parts += "read-back: '$readBack'" }
+    return [PSCustomObject]@{ Ok = $false; Method = ''; Detail = ($parts -join '; ') }
+}
+
 function Rename-BluetoothDevice {
     <#
     .SYNOPSIS
@@ -791,11 +954,23 @@ function Rename-BluetoothDevice {
     $r = Set-RegistryValueWithPrivilege -HivePath $bthportKey -ValueName 'FriendlyName' -ValueData $nameBytes -Kind ([Microsoft.Win32.RegistryValueKind]::Binary)
     $results += [PSCustomObject]@{ Target = 'BTHPORT'; Ok = $r.Ok; Method = $r.Method; Detail = $r.Detail }
 
-    # 2. BTHENUM — write as REG_SZ (classic BT PnP entries)
-    # 3. BTHLE — write as REG_SZ (BLE PnP entries)
+    # 2. The device's own Plug and Play entries, through the supported
+    #    device-property API (SetupDiSetDeviceProperty). Entries set this way
+    #    are skipped by the registry writes below.
+    $setByApi = @{}
+    foreach ($id in (Get-BluetoothDevNodeIds -Mac $Device.Mac)) {
+        $label = ($id -split '\\')[0].ToUpper()
+        $r = Set-DevNodeFriendlyName -InstanceId $id -Name $NewName
+        $results += [PSCustomObject]@{ Target = "$label device property ($($id.Split('\')[-1]))"; Ok = $r.Ok; Method = $r.Method; Detail = $r.Detail }
+        if ($r.Ok) { $setByApi[$id.ToUpper()] = $true }
+    }
+
+    # 3. BTHENUM / BTHLE registry — write as REG_SZ. Fallback for any entry the
+    #    device-property API could not set, and for classic Bluetooth profile
+    #    entries, which BluFang has always renamed this way.
     # Note: Microsoft documents the Enum tree as reserved for the OS ("Drivers and
     # Windows applications must not access the Enum tree directly"). These writes
-    # are kept for now; see the open question in the pull request.
+    # are kept as a fallback.
     $enumTargets = @(
         @{ Label = 'BTHENUM'; Base = 'HKLM:\SYSTEM\CurrentControlSet\Enum\BTHENUM'; Match = $macUpper },
         @{ Label = 'BTHLE';   Base = 'HKLM:\SYSTEM\CurrentControlSet\Enum\BTHLE';   Match = $mac }
@@ -805,9 +980,11 @@ function Rename-BluetoothDevice {
         $keys = Get-ChildItem $t.Base -Recurse -ErrorAction SilentlyContinue |
             Where-Object { $_.PSChildName -match $t.Match }
         foreach ($k in $keys) {
+            $subKey = $k.Name -replace '^HKEY_LOCAL_MACHINE\\', ''
+            $instanceId = ($subKey -replace '^SYSTEM\\CurrentControlSet\\Enum\\', '').ToUpper()
+            if ($setByApi.ContainsKey($instanceId)) { continue }
             $fnProp = Get-ItemProperty -Path $k.PSPath -Name 'FriendlyName' -ErrorAction SilentlyContinue
             if ($fnProp -and $null -ne $fnProp.FriendlyName) {
-                $subKey = $k.Name -replace '^HKEY_LOCAL_MACHINE\\', ''
                 $r = Set-RegistryValueWithPrivilege -HivePath $subKey -ValueName 'FriendlyName' -ValueData $NewName -Kind ([Microsoft.Win32.RegistryValueKind]::String)
                 $results += [PSCustomObject]@{ Target = "$($t.Label) ($($k.PSChildName))"; Ok = $r.Ok; Method = $r.Method; Detail = $r.Detail }
             }
@@ -815,6 +992,49 @@ function Rename-BluetoothDevice {
     }
 
     return $results
+}
+
+function Show-NameCheckAfterRestart {
+    <#
+    .SYNOPSIS
+    After the Bluetooth service restarts, reads each name again and says
+    whether it kept the new name or went back, so the output shows which
+    place Windows resets.
+    #>
+    param([PSCustomObject]$Device, [string]$NewName)
+
+    Write-Host ''
+    Write-Host '  Name check after the restart:' -ForegroundColor Cyan
+
+    $mac = $Device.Mac.ToLower()
+    $bthportPath = "HKLM:\SYSTEM\CurrentControlSet\Services\BTHPORT\Parameters\Devices\$mac"
+    $now = ''
+    $props = Get-ItemProperty -Path $bthportPath -Name 'FriendlyName' -ErrorAction SilentlyContinue
+    if ($props -and $props.FriendlyName -is [byte[]]) {
+        $b = $props.FriendlyName
+        $len = [Array]::IndexOf($b, [byte]0)
+        if ($len -lt 0) { $len = $b.Length }
+        if ($len -gt 0) { $now = [System.Text.Encoding]::UTF8.GetString($b, 0, $len) }
+    }
+    if ($now -ceq $NewName) {
+        Write-Host '    BTHPORT: kept the new name' -ForegroundColor Green
+    } else {
+        Write-Host "    BTHPORT: now '$now'" -ForegroundColor Red
+    }
+
+    foreach ($id in (Get-BluetoothDevNodeIds -Mac $Device.Mac)) {
+        $label = ($id -split '\\')[0].ToUpper()
+        $readError = $null
+        $now = [BluFang.DevNodeName]::Get($id, [ref]$readError)
+        if ($readError) {
+            Write-Host "    $label device property: could not read - $readError" -ForegroundColor Yellow
+        } elseif ($now -ceq $NewName) {
+            Write-Host "    $label device property: kept the new name" -ForegroundColor Green
+        } else {
+            Write-Host "    $label device property: now '$now'" -ForegroundColor Red
+        }
+    }
+    Write-Host '  Settings may only show a change after the device reconnects.' -ForegroundColor DarkGray
 }
 
 function Restore-BluetoothDeviceName {
@@ -1023,12 +1243,12 @@ function Show-DeviceDetails {
 
                             Write-Host ''
                             if ($okCount -eq $renameResults.Count) {
-                                Write-Host "  Renamed: all $okCount registry values now hold the new name." -ForegroundColor Green
+                                Write-Host "  Renamed: all $okCount names now read back with the new name." -ForegroundColor Green
                             } elseif ($okCount -gt 0) {
-                                Write-Host "  Rename incomplete: $okCount of $($renameResults.Count) registry values hold the new name." -ForegroundColor Yellow
+                                Write-Host "  Rename incomplete: $okCount of $($renameResults.Count) names read back with the new name." -ForegroundColor Yellow
                                 Write-Host '  Windows may keep showing the old name. The FAILED lines above say why.' -ForegroundColor Yellow
                             } else {
-                                Write-Host '  Rename failed: no registry value could be changed. The FAILED lines above say why.' -ForegroundColor Red
+                                Write-Host '  Rename failed: no name could be changed. The FAILED lines above say why.' -ForegroundColor Red
                             }
                             Write-Host '  You may need to reconnect the device or restart Bluetooth.' -ForegroundColor DarkGray
                             Write-Host ''
@@ -1039,6 +1259,12 @@ function Show-DeviceDetails {
                                 Restart-Service bthserv -Force -ErrorAction SilentlyContinue
                                 Start-Sleep -Seconds 2
                                 Write-Host '  Done.' -ForegroundColor Green
+                                # Give the device a few seconds to reconnect, then check each name again
+                                Start-Sleep -Seconds 8
+                                Show-NameCheckAfterRestart -Device $Device -NewName $newName
+                                Write-Host ''
+                                Write-Host '  Press any key to continue...' -ForegroundColor DarkCyan
+                                [void][Console]::ReadKey($true)
                             }
                         } catch {
                             Write-Host "  Error: $_" -ForegroundColor Red
