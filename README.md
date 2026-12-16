@@ -74,11 +74,14 @@ Fields only appear when the data is available for that device.
 A rename writes the new name to:
 
 1. `HKLM\SYSTEM\CurrentControlSet\Services\BTHPORT\Parameters\Devices\<mac>` as the `FriendlyName` value (REG_BINARY, UTF-8)
-2. Any matching `FriendlyName` values under `HKLM\SYSTEM\CurrentControlSet\Enum\BTHENUM` and `...\Enum\BTHLE` (REG_SZ)
+2. The `DEVPKEY_Device_FriendlyName` device property of the device's own Plug and Play entries (`BTHENUM\DEV_<mac>` and `BTHLE\DEV_<mac>`), set with `SetupDiSetDeviceProperty` and read back with `SetupDiGetDeviceProperty`. This is the way Microsoft documents for changing a device's friendly name.
+3. As a fallback, any matching `FriendlyName` values under `HKLM\SYSTEM\CurrentControlSet\Enum\BTHENUM` and `...\Enum\BTHLE` (REG_SZ) that step 2 did not set, such as classic Bluetooth profile entries
 
 If a plain write is refused, BluFang enables the `SeTakeOwnershipPrivilege` privilege, takes ownership of the key for the Administrators group, grants Administrators write access, and writes again, falling back to `reg.exe` as a last resort. After every write it reads the value back. A value is reported as `OK` only when the read-back holds the new name; otherwise it is reported as `FAILED` with the reason. The device list shows the new name only once the `BTHPORT` value has been read back with it.
 
-After a rename, BluFang offers to restart the Bluetooth Support Service (`bthserv`). You may still need to reconnect the device before the new name shows up everywhere in Windows.
+After a rename, BluFang offers to restart the Bluetooth Support Service (`bthserv`). If you restart it, BluFang reads each name again and shows whether it kept the new name or went back. You may still need to reconnect the device before the new name shows up everywhere in Windows.
+
+Windows may put a Bluetooth device's name back after a restart or reconnect, whichever way it was set, and BluFang can't prevent that.
 
 ## Screenshots
 
